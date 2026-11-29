@@ -90,6 +90,29 @@ impl<T: 'static> DragMoveEvent<T> {
     }
 }
 
+fn focus_scroll_delta(
+    view_start: Pixels,
+    view_end: Pixels,
+    target_start: Pixels,
+    target_end: Pixels,
+) -> Pixels {
+    let visible = target_start >= view_start && target_end <= view_end;
+    let covers_view = target_start <= view_start && target_end >= view_end;
+    if visible || covers_view {
+        return Pixels::ZERO;
+    }
+    if target_end <= view_start || target_start >= view_end {
+        return (target_start + target_end - view_start - view_end) / 2.;
+    }
+    let to_start = target_start - view_start;
+    let to_end = target_end - view_end;
+    if to_start.abs() <= to_end.abs() {
+        to_start
+    } else {
+        to_end
+    }
+}
+
 impl Interactivity {
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2529,9 +2552,27 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
+                            let outer_target = self
+                                .scroll_offset
+                                .is_some()
+                                .then(|| window.focus_scroll_target.take())
+                                .flatten();
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            self.scroll_to_focus_target(bounds, &style, window);
+                            if window.focus_scroll_target.is_none() {
+                                window.focus_scroll_target = outer_target;
+                            }
+                            if window.scroll_to_focus
+                                && self
+                                    .tracked_focus_handle
+                                    .as_ref()
+                                    .is_some_and(|handle| handle.is_focused(window))
+                            {
+                                window.focus_scroll_target = Some(bounds);
+                                window.request_autoscroll(bounds);
+                            }
                             (result, element_state)
                         },
                     )
@@ -2568,6 +2609,77 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
+    fn scroll_to_focus_target(&self, bounds: Bounds<Pixels>, style: &Style, window: &mut Window) {
+        let (Some(scroll_offset), Some(target)) =
+            (self.scroll_offset.as_ref(), window.focus_scroll_target)
+        else {
+            return;
+        };
+        let scroll_max = self.scroll_max(bounds, style, window);
+        let scroll_axis = |offset: &mut Pixels, max: Pixels, delta: Pixels| {
+            let previous = *offset;
+            *offset = (previous - delta).clamp(-max, Pixels::ZERO);
+            *offset - previous
+        };
+        let mut shift = Point::default();
+        {
+            let mut offset = scroll_offset.borrow_mut();
+            if style.overflow.x == Overflow::Scroll {
+                let delta = focus_scroll_delta(
+                    bounds.left(),
+                    bounds.right(),
+                    target.left(),
+                    target.right(),
+                );
+                shift.x = scroll_axis(&mut offset.x, scroll_max.x, delta);
+            }
+            if style.overflow.y == Overflow::Scroll {
+                let delta = focus_scroll_delta(
+                    bounds.top(),
+                    bounds.bottom(),
+                    target.top(),
+                    target.bottom(),
+                );
+                shift.y = scroll_axis(&mut offset.y, scroll_max.y, delta);
+            }
+        }
+        if shift != Point::default() {
+            window.focus_scroll_target = Some(Bounds {
+                origin: target.origin + shift,
+                size: target.size,
+            });
+            window.request_animation_frame();
+        }
+    }
+
+    fn scroll_max(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> Point<Pixels> {
+        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+            const ROUNDING_FACTOR: f32 = 100.0;
+            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+        }
+
+        let rem_size = window.rem_size();
+        // Taffy lays the box out with the padding snapped to the device pixel
+        // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
+        // rem size, it exceeds `bounds` and leaves the box scrollable by the
+        // sub-pixel difference.
+        let padding = style
+            .padding
+            .to_pixels(bounds.size.into(), rem_size)
+            .map(|edge| window.pixel_snap(*edge));
+        let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+        // The floating point values produced by Taffy and ours often vary
+        // slightly after ~5 decimal places. This can lead to cases where after
+        // subtracting these, the container becomes scrollable for less than
+        // 0.00000x pixels. As we generally don't benefit from a precision that
+        // high for the maximum scroll, we round the scroll max to 2 decimal
+        // places here.
+        let padded_content_size = self.content_size + padding_size;
+        Point::from(padded_content_size - bounds.size)
+            .map(round_to_two_decimals)
+            .max(&Default::default())
+    }
+
     fn clamp_scroll_position(
         &self,
         bounds: Bounds<Pixels>,
@@ -2575,11 +2687,6 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) -> Point<Pixels> {
-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-            const ROUNDING_FACTOR: f32 = 100.0;
-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
-        }
-
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             let mut tracked_scroll_handle = self
@@ -2591,26 +2698,7 @@ impl Interactivity {
                 scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
             }
 
-            let rem_size = window.rem_size();
-            // Taffy lays the box out with the padding snapped to the device pixel
-            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
-            // rem size, it exceeds `bounds` and leaves the box scrollable by the
-            // sub-pixel difference.
-            let padding = style
-                .padding
-                .to_pixels(bounds.size.into(), rem_size)
-                .map(|edge| window.pixel_snap(*edge));
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
-            // The floating point values produced by Taffy and ours often vary
-            // slightly after ~5 decimal places. This can lead to cases where after
-            // subtracting these, the container becomes scrollable for less than
-            // 0.00000x pixels. As we generally don't benefit from a precision that
-            // high for the maximum scroll, we round the scroll max to 2 decimal
-            // places here.
-            let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
-                .map(round_to_two_decimals)
-                .max(&Default::default());
+            let scroll_max = self.scroll_max(bounds, style, window);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -5530,6 +5618,155 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn focus_scrolling_matches_chromium() {
+        let scroll_after_focus = |scroll: f32, start: f32, length: f32| {
+            f32::from(focus_scroll_delta(
+                px(scroll),
+                px(scroll + 200.),
+                px(start),
+                px(start + length),
+            )) + scroll
+        };
+        assert_eq!(scroll_after_focus(0., 80., 40.), 0.);
+        assert_eq!(scroll_after_focus(0., 600., 40.), 520.);
+        assert_eq!(scroll_after_focus(20., 200., 40.), 40.);
+        assert_eq!(scroll_after_focus(0., 200., 40.), 120.);
+        assert_eq!(scroll_after_focus(800., 200., 40.), 120.);
+        assert_eq!(scroll_after_focus(220., 200., 40.), 200.);
+        assert_eq!(scroll_after_focus(240., 200., 40.), 120.);
+        assert_eq!(scroll_after_focus(0., 1200., 300.), 1250.);
+        assert_eq!(scroll_after_focus(1100., 1200., 300.), 1200.);
+    }
+
+    struct FocusScrollTest {
+        spacer: Pixels,
+        inner: crate::ScrollHandle,
+        outer: crate::ScrollHandle,
+        focus_handles: Vec<FocusHandle>,
+    }
+
+    impl Render for FocusScrollTest {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer")
+                .h(px(400.))
+                .w(px(400.))
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(div().h(self.spacer))
+                .child(
+                    div()
+                        .id("inner")
+                        .h(px(200.))
+                        .w(px(300.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.inner)
+                        .children(
+                            self.focus_handles
+                                .iter()
+                                .map(|handle| div().track_focus(handle).h(px(40.)).w(px(100.))),
+                        ),
+                )
+                .child(div().h(px(900.)))
+        }
+    }
+
+    struct FocusScroll {
+        window: AnyWindowHandle,
+        inner: crate::ScrollHandle,
+        outer: crate::ScrollHandle,
+        focus_handles: Vec<FocusHandle>,
+    }
+
+    impl FocusScroll {
+        fn new(spacer: f32, cx: &mut TestAppContext) -> Self {
+            let (inner, outer) = (crate::ScrollHandle::new(), crate::ScrollHandle::new());
+            let focus_handles: Vec<FocusHandle> =
+                cx.update(|cx| (0..30).map(|_| cx.focus_handle().tab_stop(true)).collect());
+            let window = cx
+                .add_window({
+                    let (inner, outer) = (inner.clone(), outer.clone());
+                    let focus_handles = focus_handles.clone();
+                    move |_, _| FocusScrollTest {
+                        spacer: px(spacer),
+                        inner,
+                        outer,
+                        focus_handles,
+                    }
+                })
+                .into();
+            let test = Self {
+                window,
+                inner,
+                outer,
+                focus_handles,
+            };
+            test.draw(cx);
+            test
+        }
+
+        fn draw(&self, cx: &mut TestAppContext) {
+            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update_window(self.window, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+        }
+
+        fn focus(&self, index: usize, cx: &mut TestAppContext) {
+            cx.update_window(self.window, |_, window, cx| {
+                window.focus(&self.focus_handles[index], cx)
+            })
+            .unwrap();
+            self.draw(cx);
+        }
+
+        fn tab(&self, forward: bool, cx: &mut TestAppContext) -> (f32, f32) {
+            cx.update_window(self.window, |_, window, cx| {
+                if forward {
+                    window.focus_next(cx)
+                } else {
+                    window.focus_prev(cx)
+                }
+            })
+            .unwrap();
+            self.draw(cx);
+            self.offsets()
+        }
+
+        fn offsets(&self) -> (f32, f32) {
+            (
+                -f32::from(self.inner.offset().y),
+                -f32::from(self.outer.offset().y),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn tab_scrolls_the_focused_element_into_view(cx: &mut TestAppContext) {
+        let test = FocusScroll::new(100., cx);
+        test.focus(3, cx);
+        assert_eq!(test.tab(true, cx), (0., 0.));
+        assert_eq!(test.tab(true, cx), (120., 0.));
+        assert_eq!(test.tab(true, cx), (120., 0.));
+        test.focus(3, cx);
+        assert_eq!(test.tab(false, cx), (0., 0.));
+        test.focus(28, cx);
+        assert_eq!(test.offsets(), (0., 0.));
+        assert_eq!(test.tab(true, cx), (1000., 0.));
+    }
+
+    #[crate::test]
+    fn outer_scroll_containers_follow_the_focused_element(cx: &mut TestAppContext) {
+        let test = FocusScroll::new(300., cx);
+        test.focus(14, cx);
+        assert_eq!(test.tab(true, cx), (520., 20.));
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
