@@ -16,6 +16,8 @@ mod apple_build {
 
     use cbindgen::Config;
 
+    const BACKDROP_SHADER_PATH: &str = "./src/shaders_backdrop.metal";
+
     pub fn run() {
         let header_path = generate_shader_bindings();
 
@@ -112,7 +114,9 @@ mod apple_build {
         fn stitch_header(header: &Path, shader_path: &Path) -> std::io::Result<PathBuf> {
             let header_contents = std::fs::read_to_string(header)?;
             let shader_contents = std::fs::read_to_string(shader_path)?;
-            let stitched_contents = format!("{header_contents}\n{shader_contents}");
+            let backdrop_contents = std::fs::read_to_string(BACKDROP_SHADER_PATH)?;
+            let stitched_contents =
+                format!("{header_contents}\n{shader_contents}\n{backdrop_contents}");
             let out_path =
                 PathBuf::from(env::var("OUT_DIR").unwrap()).join("stitched_shaders.metal");
             std::fs::write(&out_path, stitched_contents)?;
@@ -122,6 +126,7 @@ mod apple_build {
         let shader_path = PathBuf::from(shader_source_path);
         stitch_header(header_path, &shader_path).unwrap();
         println!("cargo:rerun-if-changed={shader_source_path}");
+        println!("cargo:rerun-if-changed={BACKDROP_SHADER_PATH}");
     }
 
     #[cfg(not(feature = "runtime_shaders"))]
@@ -167,7 +172,14 @@ mod apple_build {
         // location is the build's canonical output directory, never the
         // checkout (corgi rejects artifacts that embed the build path).
         let staged_shader_path = out_dir.join("shaders.metal");
-        std::fs::copy(shader_path, &staged_shader_path).unwrap();
+        println!("cargo:rerun-if-changed={BACKDROP_SHADER_PATH}");
+        let shader_contents = std::fs::read_to_string(shader_path).unwrap();
+        let backdrop_contents = std::fs::read_to_string(BACKDROP_SHADER_PATH).unwrap();
+        std::fs::write(
+            &staged_shader_path,
+            format!("{shader_contents}\n{backdrop_contents}"),
+        )
+        .unwrap();
 
         // When targeting macOS 12+, both `metal` and `metallib` also record
         // their working directory in the metallib. Run them from OUT_DIR so

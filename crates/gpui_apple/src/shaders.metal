@@ -81,9 +81,11 @@ vertex QuadFragmentInput quad_vertex(
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]],
+    constant uint *quad_pass_draws_opaque
+    [[buffer(QuadInputIndex_QuadPassDrawsOpaque)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (*quad_pass_draws_opaque == 0u && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;

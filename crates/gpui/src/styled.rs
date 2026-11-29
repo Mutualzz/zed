@@ -554,7 +554,6 @@ pub trait Styled: Sized {
     }
 
     /// Blurs this element and everything in it as one image, like CSS `filter: blur(radius)`.
-    /// The Metal renderer paints the element unblurred.
     fn filter_blur(mut self, radius: impl Into<crate::Pixels>) -> Self {
         self.style().filter_blur = Some(radius.into());
         self
@@ -562,7 +561,7 @@ pub trait Styled: Sized {
 
     /// Tilts this element and everything in it around its horizontal centre line when
     /// painting, like CSS `transform: perspective(perspective) rotateX(degrees)`. Layout and
-    /// hit testing are unchanged. The Metal renderer paints it flat.
+    /// hit testing are unchanged.
     fn perspective_tilt(mut self, degrees: f32, perspective: impl Into<crate::Pixels>) -> Self {
         self.style().perspective_tilt = Some(crate::PerspectiveTilt {
             degrees,
