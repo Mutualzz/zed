@@ -49,9 +49,10 @@ use super::{
 };
 
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, dom_code,
+    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -1151,6 +1152,7 @@ impl X11Client {
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
+                let dom_code = dom_code(event.detail.into());
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
                 let keystroke = {
@@ -1159,6 +1161,9 @@ impl X11Client {
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
+                        let input = modifier_key_input(&state, dom_code, true);
+                        drop(state);
+                        window.handle_input(input);
                         return Some(());
                     }
 
@@ -1206,7 +1211,7 @@ impl X11Client {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
-                    code: None,
+                    code: dom_code,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -1215,6 +1220,7 @@ impl X11Client {
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
+                let dom_code = dom_code(event.detail.into());
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
                 let keystroke = {
@@ -1223,6 +1229,9 @@ impl X11Client {
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
+                        let input = modifier_key_input(&state, dom_code, false);
+                        drop(state);
+                        window.handle_input(input);
                         return Some(());
                     }
 
@@ -1231,7 +1240,7 @@ impl X11Client {
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent {
                     keystroke,
-                    code: None,
+                    code: dom_code,
                 }));
             }
             Event::XinputButtonPress(event) => {
@@ -2865,6 +2874,19 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
 #[inline]
 fn valid_scale_factor(scale_factor: f32) -> bool {
     scale_factor.is_sign_positive() && scale_factor.is_normal()
+}
+
+fn modifier_key_input(
+    state: &X11ClientState,
+    code: Option<&'static str>,
+    pressed: bool,
+) -> PlatformInput {
+    PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+        modifiers: state.last_modifiers_changed_event,
+        capslock: state.last_capslock_changed_event,
+        code,
+        key_pressed: Some(pressed),
+    })
 }
 
 #[inline]

@@ -89,9 +89,10 @@ use super::{
 
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    capslock_from_xkb, cursor_style_to_icon_names, dom_code, get_xkb_compose_state,
+    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
+    reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -2147,8 +2148,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
+                let code = dom_code(keycode.raw());
 
                 match key_state {
+                    wl_keyboard::KeyState::Pressed | wl_keyboard::KeyState::Released
+                        if keysym.is_modifier_key() =>
+                    {
+                        let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                            modifiers: state.modifiers,
+                            capslock: state.capslock,
+                            code,
+                            key_pressed: Some(key_state == wl_keyboard::KeyState::Pressed),
+                        });
+                        drop(state);
+                        focused_window.handle_input(input);
+                    }
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
@@ -2196,7 +2210,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             keystroke: keystroke.clone(),
                             is_held: false,
                             prefer_character_input: false,
-                            code: None,
+                            code,
                         });
 
                         state.repeat.current_id += 1;
@@ -2212,7 +2226,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     keystroke,
                                     is_held: true,
                                     prefer_character_input: false,
-                                    code: None,
+                                    code,
                                 });
                                 let this = this.clone();
                                 move |event_timestamp, _metadata, _| {
@@ -2246,7 +2260,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
-                            code: None,
+                            code,
                         });
 
                         if state.repeat.current_keycode == Some(keycode) {
