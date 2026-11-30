@@ -7497,6 +7497,13 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Like [`Self::activate_window`], with an activation token another program handed us (the
+    /// `ActivationToken` of a clicked notification). Wayland compositors need one to let a window
+    /// take focus; other platforms ignore it.
+    pub fn activate_window_with_token(&self, token: String) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
