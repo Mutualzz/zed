@@ -7509,6 +7509,17 @@ impl Window {
         self.platform_window.request_attention();
     }
 
+    /// Takes the window off the screen and the taskbar, like closing an app to the tray, until
+    /// [`Self::show_window`]. Unmaps the window on Wayland and X11; other platforms minimize it.
+    pub fn hide_window(&self) {
+        self.platform_window.hide();
+    }
+
+    /// Puts a window hidden with [`Self::hide_window`] back and brings it to the foreground.
+    pub fn show_window(&self) {
+        self.platform_window.show();
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();

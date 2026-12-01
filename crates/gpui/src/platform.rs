@@ -1343,6 +1343,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
+    /// Takes the window off the screen and the taskbar until [`Self::show`]. Platforms without a
+    /// way to do that minimize it.
+    fn hide(&self) {
+        self.minimize();
+    }
+    /// Puts a hidden window back on the screen and brings it to the foreground.
+    fn show(&self) {
+        self.activate();
+    }
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;

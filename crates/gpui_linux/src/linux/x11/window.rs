@@ -1682,6 +1682,24 @@ impl PlatformWindow for X11Window {
             .unwrap_or_default()
     }
 
+    fn hide(&self) {
+        check_reply(
+            || "X11 UnmapWindow failed.",
+            self.0.xcb.unmap_window(self.0.x_window),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
+    fn show(&self) {
+        check_reply(
+            || "X11 MapWindow failed.",
+            self.0.xcb.map_window(self.0.x_window),
+        )
+        .log_err();
+        self.activate();
+    }
+
     fn minimize(&self) {
         let state = self.0.state.borrow();
         const WINDOW_ICONIC_STATE: u32 = 3;

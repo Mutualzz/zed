@@ -108,6 +108,10 @@ pub struct WaylandWindowState {
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
+    title: Option<String>,
+    min_size: Option<Size<Pixels>>,
+    /// The window gave up its xdg role, so the compositor doesn't show it.
+    hidden: bool,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -590,9 +594,13 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        let title = options
+            .titlebar
+            .and_then(|titlebar| titlebar.title)
+            .map(|title| title.to_string());
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
+            if let Some(title) = title.clone() {
+                xdg_state.toplevel.set_title(title);
             }
 
             if let Some(app_id) = options.app_id.as_ref() {
@@ -613,6 +621,9 @@ impl WaylandWindowState {
             children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
+            title,
+            min_size: options.window_min_size,
+            hidden: false,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -946,6 +957,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+        if self.state.borrow().hidden {
+            return;
+        }
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
@@ -974,6 +988,10 @@ impl WaylandWindowStatePtr {
 
     fn complete_frame(&self) {
         let mut state = self.state.borrow_mut();
+        if state.hidden {
+            self.frame_loop.set(FrameLoop::Unconfigured);
+            return;
+        }
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
@@ -1934,14 +1952,20 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel()
+            && !state.hidden
+        {
             toplevel.set_title(title.to_string());
         }
+        state.title = Some(title.to_string());
     }
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let Some(toplevel) = state.surface_state.toplevel()
+            && !state.hidden
+        {
             toplevel.set_app_id(app_id.to_owned());
         }
         state.app_id = Some(app_id.to_owned());
@@ -1975,6 +1999,75 @@ impl PlatformWindow for WaylandWindow {
         if let Some(toplevel) = self.borrow().surface_state.toplevel() {
             toplevel.set_minimized();
         }
+    }
+
+    fn hide(&self) {
+        let mut state = self.borrow_mut();
+        if state.hidden || state.surface_state.toplevel().is_none() {
+            return;
+        }
+        state.hidden = true;
+        if let Some(decoration) = state.surface_state.decoration() {
+            decoration.destroy();
+        }
+        state.surface_state.destroy();
+        // A surface needs to be without a buffer before it can take a new role.
+        state.surface.attach(None, 0, 0);
+        state.surface.commit();
+        state.pending_frame_callback = None;
+        state.in_progress_configure = None;
+        state.presentation = PresentationState::Unpresented;
+        drop(state);
+        self.0.frame_loop.set(FrameLoop::Unconfigured);
+    }
+
+    fn show(&self) {
+        if !self.borrow().hidden {
+            self.activate();
+            return;
+        }
+        let mut state = self.borrow_mut();
+        let globals = state.globals.clone();
+        let surface_id = state.surface.id();
+        let xdg_surface =
+            globals
+                .wm_base
+                .get_xdg_surface(&state.surface, &globals.qh, surface_id.clone());
+        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface_id.clone());
+        if let Some(title) = state.title.clone() {
+            toplevel.set_title(title);
+        }
+        if let Some(app_id) = state.app_id.clone() {
+            toplevel.set_app_id(app_id);
+        }
+        if let Some(size) = state.min_size {
+            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+        }
+        if let Some(renderer) = &state.renderer {
+            let max_texture_size = renderer.max_texture_size() as i32;
+            toplevel.set_max_size(max_texture_size, max_texture_size);
+        }
+        if state.maximized {
+            toplevel.set_maximized();
+        }
+        if state.fullscreen {
+            toplevel.set_fullscreen(None);
+        }
+        let decoration = globals.decoration_manager.as_ref().map(|manager| {
+            let decoration =
+                manager.get_toplevel_decoration(&toplevel, &globals.qh, surface_id.clone());
+            decoration.set_mode(state.decorations.to_xdg());
+            decoration
+        });
+        state.surface_state = WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
+            xdg_surface,
+            toplevel,
+            decoration,
+            dialog: None,
+        });
+        state.hidden = false;
+        state.redraw_requested = true;
+        state.surface.commit();
     }
 
     fn zoom(&self) {
@@ -2057,6 +2150,9 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        if state.hidden {
+            return;
+        }
         let Some(renderer) = &mut state.renderer else {
             return;
         };
