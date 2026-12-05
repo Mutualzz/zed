@@ -22,10 +22,10 @@ use crate::{
     SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
-    prelude::*, px, rems, size, transparent_black,
+    TextStyleRefinement, ThermalState, Transformation, TransformationMatrix, Underline,
+    UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls,
+    WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1665,6 +1665,9 @@ pub struct ImageFilter {
     pub brightness: f32,
     /// Saturation multiplier; `0.0` is fully desaturated, `1.0` leaves the image unchanged.
     pub saturation: f32,
+    /// Rotation, scale and translation around the center of the painted bounds, like CSS
+    /// `transform` with the default origin. Doesn't affect layout or hit testing.
+    pub transformation: Option<Transformation>,
 }
 
 impl Default for ImageFilter {
@@ -1673,6 +1676,7 @@ impl Default for ImageFilter {
             grayscale: false,
             brightness: 1.0,
             saturation: 1.0,
+            transformation: None,
         }
     }
 }
@@ -5747,6 +5751,7 @@ impl Window {
                 opacity,
                 brightness: 1.0,
                 saturation: 1.0,
+                transformation: TransformationMatrix::unit(),
             });
         }
         Ok(())
@@ -5967,6 +5972,11 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
+            transformation: filter
+                .transformation
+                .map_or_else(TransformationMatrix::unit, |transformation| {
+                    transformation.into_matrix(bounds.center(), self.scale_factor())
+                }),
         });
         Ok(())
     }

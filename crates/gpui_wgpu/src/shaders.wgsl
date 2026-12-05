@@ -1451,6 +1451,7 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    transformation: TransformationMatrix,
 }
 
 
@@ -1459,6 +1460,14 @@ struct PolySpriteVarying {
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) sprite_id: u32,
     @location(2) @interpolate(flat) opacity: f32,
+    @location(3) local_position: vec2<f32>,
+    @location(4) clip_distances: vec4<f32>,
+}
+
+fn is_unit_transformation(transform: TransformationMatrix) -> bool {
+    return all(transform.rotation_scale[0] == vec2<f32>(1.0, 0.0))
+        && all(transform.rotation_scale[1] == vec2<f32>(0.0, 1.0))
+        && all(transform.translation == vec2<f32>(0.0));
 }
 
 @vertex
@@ -1467,10 +1476,20 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = load_poly_sprite(instance_id);
 
     var out = PolySpriteVarying();
-    let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
-    let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u
+    let untransformed = is_unit_transformation(sprite.transformation);
+    if (untransformed) {
+        let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+        out.position = to_device_position_impl(clipped.position);
+        out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
+        out.local_position = clipped.position;
+        out.clip_distances = vec4<f32>(1.0);
+    } else {
+        out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+        out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+        out.local_position = unit_vertex * vec2<f32>(sprite.bounds.size) + sprite.bounds.origin;
+        out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    }
+    let simple = untransformed && !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u
         && sprite.brightness == 1.0 && sprite.saturation == 1.0;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
@@ -1482,6 +1501,10 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     var color = textureSample(t_sprite, s_sprite, input.tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
+    }
+
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
@@ -1496,7 +1519,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(color.rgb * sprite.brightness, color.a);
     }
     color = vec4<f32>(saturate(color.rgb), color.a);
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    let distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 

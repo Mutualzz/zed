@@ -215,6 +215,7 @@ pub struct ImageStyle {
     grayscale: bool,
     brightness: f32,
     saturation: f32,
+    transformation: Option<crate::Transformation>,
     blur: Pixels,
     object_fit: ObjectFit,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
@@ -227,6 +228,7 @@ impl Default for ImageStyle {
             grayscale: false,
             brightness: 1.0,
             saturation: 1.0,
+            transformation: None,
             blur: px(0.0),
             object_fit: ObjectFit::Contain,
             loading: None,
@@ -255,6 +257,14 @@ pub trait StyledImage: Sized {
     /// Change the image's saturation, like the CSS `saturate()` filter (`1.0` is unchanged).
     fn saturate(mut self, saturation: f32) -> Self {
         self.image_style().saturation = saturation;
+        self
+    }
+
+    /// Rotate, scale or move the painted image around the center of its bounds, like CSS
+    /// `transform` with the default origin. Layout and hit testing keep the untransformed
+    /// bounds.
+    fn with_transformation(mut self, transformation: crate::Transformation) -> Self {
+        self.image_style().transformation = Some(transformation);
         self
     }
 
@@ -626,6 +636,7 @@ impl Element for Img {
                                 grayscale: self.style.grayscale,
                                 brightness: self.style.brightness,
                                 saturation: self.style.saturation,
+                                transformation: self.style.transformation,
                             },
                         )
                         .log_err();

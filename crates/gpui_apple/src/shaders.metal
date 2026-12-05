@@ -717,7 +717,18 @@ struct PolychromeSpriteFragmentInput {
   float2 tile_position;
   uint sprite_id [[flat]];
   float opacity [[flat]];
+  float2 local_position;
+  float4 clip_distance;
 };
+
+bool is_unit_transformation(TransformationMatrix transformation) {
+  return transformation.rotation_scale[0][0] == 1.0 &&
+         transformation.rotation_scale[0][1] == 0.0 &&
+         transformation.rotation_scale[1][0] == 0.0 &&
+         transformation.rotation_scale[1][1] == 1.0 &&
+         transformation.translation[0] == 0.0 &&
+         transformation.translation[1] == 0.0;
+}
 
 vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     uint vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
@@ -728,20 +739,40 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   PolychromeSprite sprite = sprites[sprite_id];
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
-  float2 tile_position =
-      to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
-  bool simple = !has_rounded_corners(sprite.corner_radii) &&
+  bool untransformed = is_unit_transformation(sprite.transformation);
+  float4 device_position;
+  float2 tile_position;
+  float2 local_position;
+  float4 clip_distance;
+  if (untransformed) {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+    tile_position =
+        to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
+    local_position = clipped.position;
+    clip_distance = float4(1.0);
+  } else {
+    device_position = to_device_position_transformed(
+        unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
+    tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+    local_position =
+        unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height) +
+        float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+    clip_distance = distance_from_clip_rect_transformed(
+        unit_vertex, sprite.bounds, sprite.content_mask.bounds,
+        sprite.transformation);
+  }
+  bool simple = untransformed && !has_rounded_corners(sprite.corner_radii) &&
                 sprite.grayscale == 0u && sprite.brightness == 1.0 &&
                 sprite.saturation == 1.0;
   return PolychromeSpriteFragmentInput{
       device_position,
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
-      sprite.opacity};
+      sprite.opacity,
+      local_position,
+      clip_distance};
 }
 
 fragment float4 polychrome_sprite_fragment(
@@ -754,6 +785,10 @@ fragment float4 polychrome_sprite_fragment(
       atlas_texture.sample(atlas_texture_sampler, input.tile_position);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return float4(color.rgb, color.a * input.opacity);
+  }
+
+  if (any(input.clip_distance < float4(0.0))) {
+    return float4(0.0);
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
@@ -772,7 +807,7 @@ fragment float4 polychrome_sprite_fragment(
   }
   color.rgb = saturate(color.rgb);
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+      quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
   color.a *= input.opacity * saturate(0.5 - distance);
   return color;
 }

@@ -554,6 +554,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => {
                 sprite.bounds = transform.bounds(sprite.bounds);
                 sprite.corner_radii = transform.corners(sprite.corner_radii);
+                sprite.transformation = transform.conjugate(sprite.transformation);
                 sprite.content_mask = transform.content_mask(&sprite.content_mask, outer_mask);
             }
             Primitive::Surface(surface) => {
@@ -580,6 +581,7 @@ impl Primitive {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
+            Primitive::PolychromeSprite(sprite) => sprite.transformation,
             _ => TransformationMatrix::unit(),
         }
     }
@@ -1413,6 +1415,7 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub transformation: TransformationMatrix,
 }
 
 impl From<PolychromeSprite> for Primitive {

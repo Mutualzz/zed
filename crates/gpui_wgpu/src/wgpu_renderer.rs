@@ -3558,6 +3558,139 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn white_image_sprite(
+        renderer: &WgpuHeadlessRenderer,
+        transformation: gpui::TransformationMatrix,
+    ) -> anyhow::Result<PolychromeSprite> {
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(7),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(32, 16),
+                        std::borrow::Cow::Owned(vec![255; 32 * 16 * 4]),
+                    )))
+                },
+            )?
+            .ok_or_else(|| anyhow::anyhow!("image tile was not inserted"))?;
+        let bounds = Bounds {
+            origin: Point {
+                x: 16.0.into(),
+                y: 24.0.into(),
+            },
+            size: Size {
+                width: 32.0.into(),
+                height: 16.0.into(),
+            },
+        };
+        let frame = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: 64.0.into(),
+                height: 64.0.into(),
+            },
+        };
+        Ok(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            brightness: 1.0,
+            saturation: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds: frame },
+            corner_radii: Corners::default(),
+            transformation,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn around_center(transformation: gpui::TransformationMatrix) -> gpui::TransformationMatrix {
+        let center = Point {
+            x: 32.0.into(),
+            y: 32.0.into(),
+        };
+        gpui::TransformationMatrix::unit()
+            .translate(center)
+            .compose(transformation)
+            .translate(Point {
+                x: (-32.0).into(),
+                y: (-32.0).into(),
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_sprites_rotate_around_their_transformation() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let untransformed = white_image_sprite(&renderer, gpui::TransformationMatrix::unit())?;
+        let rotated = white_image_sprite(
+            &renderer,
+            around_center(
+                gpui::TransformationMatrix::unit()
+                    .rotate(gpui::radians(std::f32::consts::FRAC_PI_2)),
+            ),
+        )?;
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(untransformed);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 20, 32, WHITE);
+        assert_pixel(&image, 32, 20, BLACK);
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(rotated);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 32, 20, WHITE);
+        assert_pixel(&image, 32, 44, WHITE);
+        assert_pixel(&image, 20, 32, BLACK);
+        assert_pixel(&image, 44, 32, BLACK);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_sprites_scale_each_axis_and_stay_clipped() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut squashed = white_image_sprite(
+            &renderer,
+            around_center(gpui::TransformationMatrix::unit().scale(Size {
+                width: 0.5,
+                height: 2.0,
+            })),
+        )?;
+        squashed.content_mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::default(),
+                size: Size {
+                    width: 64.0.into(),
+                    height: 36.0.into(),
+                },
+            },
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(squashed);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 32, 18, WHITE);
+        assert_pixel(&image, 20, 32, BLACK);
+        assert_pixel(&image, 44, 32, BLACK);
+        assert_pixel(&image, 32, 40, BLACK);
+        Ok(())
+    }
+
     #[test]
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
         assert!(!WEBGL_SHADERS.contains("var<storage"));
@@ -3599,7 +3732,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 26 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 32 * 4);
     }
 
     #[test]

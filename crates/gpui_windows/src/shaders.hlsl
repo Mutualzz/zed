@@ -1359,6 +1359,7 @@ struct PolychromeSprite {
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
+    TransformationMatrix transformation;
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1366,7 +1367,15 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    float2 local_position: TEXCOORD2;
+    float4 clip_distance: SV_ClipDistance;
 };
+
+bool is_unit_transformation(TransformationMatrix transformation) {
+    return all(transformation.rotation_scale[0] == float2(1.0, 0.0))
+        && all(transformation.rotation_scale[1] == float2(0.0, 1.0))
+        && all(transformation.translation == float2(0.0, 0.0));
+}
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
 
@@ -1374,14 +1383,22 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
     PolychromeSprite sprite = poly_sprites[sprite_id];
-    ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+    bool untransformed = is_unit_transformation(sprite.transformation);
 
     PolychromeSpriteFragmentInput output;
-    output.position = device_position;
-    output.tile_position = tile_position;
-    bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u
+    if (untransformed) {
+        ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+        output.position = to_device_position_impl(vertex.position);
+        output.tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+        output.local_position = vertex.position;
+        output.clip_distance = float4(1.0, 1.0, 1.0, 1.0);
+    } else {
+        output.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+        output.tile_position = to_tile_position(unit_vertex, sprite.tile);
+        output.local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+        output.clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    }
+    bool simple = untransformed && !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u
         && sprite.brightness == 1.0 && sprite.saturation == 1.0;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
@@ -1405,7 +1422,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         color.rgb *= sprite.brightness;
     }
     color.rgb = saturate(color.rgb);
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
