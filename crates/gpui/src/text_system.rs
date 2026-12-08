@@ -1,6 +1,6 @@
 mod font_fallbacks;
 mod font_features;
-mod glyph_blur;
+pub(crate) mod glyph_blur;
 mod line;
 mod line_layout;
 mod line_wrapper;

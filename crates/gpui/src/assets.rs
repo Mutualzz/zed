@@ -39,6 +39,23 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+/// Identifies the blurred alpha mask of an image's drop shadow in the sprite atlas.
+#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+pub struct RenderImageShadowParams {
+    /// The image the shadow is built from.
+    pub image_id: ImageId,
+    /// The image frame the shadow is built from.
+    pub frame_index: usize,
+    /// Visible part of the image in image pixels: left, top, width, height.
+    pub crop: [i32; 4],
+    /// Painted size of the visible part in device pixels: width, height.
+    pub size: [i32; 2],
+    /// Corner radii in device pixels: top left, top right, bottom right, bottom left.
+    pub corner_radii: [u16; 4],
+    /// CSS blur radius in device pixels (twice the `drop-shadow()` standard deviation).
+    pub blur: u16,
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image

@@ -1288,6 +1288,7 @@ pub struct Window {
     pub(crate) default_prevented: bool,
     pub(crate) text_selection: crate::text_selection::TextSelection,
     glyph_shadow: Option<crate::TextShadow>,
+    image_shadow_keys: FxHashMap<crate::ImageId, Vec<crate::RenderImageShadowParams>>,
     grayscale_text: bool,
     filter_active: bool,
     pub(crate) mouse_position: Point<Pixels>,
@@ -1668,6 +1669,9 @@ pub struct ImageFilter {
     /// Rotation, scale and translation around the center of the painted bounds, like CSS
     /// `transform` with the default origin. Doesn't affect layout or hit testing.
     pub transformation: Option<Transformation>,
+    /// A shadow in the shape of the image's visible pixels, like the CSS `drop-shadow()`
+    /// filter. It follows the image's corner radii and transformation.
+    pub drop_shadow: Option<ImageDropShadow>,
 }
 
 impl Default for ImageFilter {
@@ -1677,8 +1681,21 @@ impl Default for ImageFilter {
             brightness: 1.0,
             saturation: 1.0,
             transformation: None,
+            drop_shadow: None,
         }
     }
+}
+
+/// A CSS `drop-shadow(offset-x offset-y std-deviation color)` for an image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageDropShadow {
+    /// Offset of the shadow in logical pixels.
+    pub offset: Point<Pixels>,
+    /// Standard deviation of the Gaussian blur in logical pixels (the third length of CSS
+    /// `drop-shadow()`).
+    pub std_deviation: Pixels,
+    /// Shadow color.
+    pub color: Hsla,
 }
 
 impl Window {
@@ -2472,6 +2489,7 @@ impl Window {
             next_hitbox_id: HitboxId(0),
             text_selection: crate::text_selection::TextSelection::default(),
             glyph_shadow: None,
+            image_shadow_keys: FxHashMap::default(),
             grayscale_text: false,
             filter_active: false,
             next_tooltip_id: TooltipId::default(),
@@ -5960,6 +5978,24 @@ impl Window {
             .clamp_radii_for_quad_size(visible_bounds.size)
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
+        let transformation = filter
+            .transformation
+            .map_or_else(TransformationMatrix::unit, |transformation| {
+                transformation.into_matrix(bounds.center(), self.scale_factor())
+            });
+
+        if let Some(drop_shadow) = filter.drop_shadow {
+            self.paint_image_drop_shadow(
+                &data,
+                frame_index,
+                image_bounds,
+                visible_bounds,
+                visible_bounds_snapped,
+                corner_radii,
+                drop_shadow,
+                transformation,
+            )?;
+        }
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
@@ -5972,11 +6008,116 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
-            transformation: filter
-                .transformation
-                .map_or_else(TransformationMatrix::unit, |transformation| {
-                    transformation.into_matrix(bounds.center(), self.scale_factor())
-                }),
+            transformation,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_image_drop_shadow(
+        &mut self,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        image_bounds: Bounds<Pixels>,
+        visible_bounds: Bounds<Pixels>,
+        visible_bounds_snapped: Bounds<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+        drop_shadow: ImageDropShadow,
+        transformation: TransformationMatrix,
+    ) -> Result<()> {
+        let color = drop_shadow.color.opacity(self.element_opacity());
+        if color.a <= 0.0 {
+            return Ok(());
+        }
+        let scale_factor = self.scale_factor();
+        let image_size = data.size(frame_index);
+        let image_width = image_size.width.0 as f32;
+        let image_height = image_size.height.0 as f32;
+        let crop_left = ((visible_bounds.origin.x - image_bounds.origin.x)
+            / image_bounds.size.width
+            * image_width)
+            .round() as i32;
+        let crop_top = ((visible_bounds.origin.y - image_bounds.origin.y)
+            / image_bounds.size.height
+            * image_height)
+            .round() as i32;
+        let crop_width = (visible_bounds.size.width / image_bounds.size.width * image_width)
+            .round()
+            .max(1.0) as i32;
+        let crop_height = (visible_bounds.size.height / image_bounds.size.height * image_height)
+            .round()
+            .max(1.0) as i32;
+        let target_size = crate::image_shadow::device_size(
+            visible_bounds_snapped.size.width.0,
+            visible_bounds_snapped.size.height.0,
+        );
+        if target_size.width.0 <= 0 || target_size.height.0 <= 0 {
+            return Ok(());
+        }
+        let radius = |value: ScaledPixels| value.0.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        let params = crate::RenderImageShadowParams {
+            image_id: data.id,
+            frame_index,
+            crop: [crop_left, crop_top, crop_width, crop_height],
+            size: [target_size.width.0, target_size.height.0],
+            corner_radii: [
+                radius(corner_radii.top_left),
+                radius(corner_radii.top_right),
+                radius(corner_radii.bottom_right),
+                radius(corner_radii.bottom_left),
+            ],
+            blur: crate::image_shadow::blur_for_std_deviation(
+                drop_shadow.std_deviation.0 * scale_factor,
+            ),
+        };
+        let known = self.image_shadow_keys.entry(data.id).or_default();
+        if !known.contains(&params) {
+            known.push(params.clone());
+        }
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(params.clone().into(), &mut || {
+                let bytes = data
+                    .as_bytes(frame_index)
+                    .expect("It's the caller's job to pass a valid frame index");
+                let (mask_size, mask) = crate::image_shadow::image_shadow_mask(
+                    &crate::image_shadow::ShadowSource {
+                        bytes,
+                        image_size,
+                        crop: params.crop,
+                    },
+                    target_size,
+                    params.corner_radii,
+                    params.blur,
+                );
+                Ok(Some((mask_size, Cow::Owned(mask))))
+            })?
+            .expect("Callback above only returns Some");
+        let padding = crate::text_system::glyph_blur::blur_padding(params.blur) as f32;
+        let shadow_bounds = Bounds {
+            origin: point(
+                ScaledPixels(
+                    visible_bounds_snapped.origin.x.0
+                        + (drop_shadow.offset.x.0 * scale_factor).round()
+                        - padding,
+                ),
+                ScaledPixels(
+                    visible_bounds_snapped.origin.y.0
+                        + (drop_shadow.offset.y.0 * scale_factor).round()
+                        - padding,
+                ),
+            ),
+            size: tile.bounds.size.map(Into::into),
+        };
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE_LINEAR_COVERAGE,
+            bounds: shadow_bounds,
+            content_mask,
+            color,
+            tile,
+            transformation,
         });
         Ok(())
     }
@@ -6012,6 +6153,9 @@ impl Window {
                 frame_index,
             };
 
+            self.sprite_atlas.remove(&params.into());
+        }
+        for params in self.image_shadow_keys.remove(&data.id).unwrap_or_default() {
             self.sprite_atlas.remove(&params.into());
         }
 

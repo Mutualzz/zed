@@ -216,6 +216,7 @@ pub struct ImageStyle {
     brightness: f32,
     saturation: f32,
     transformation: Option<crate::Transformation>,
+    drop_shadow: Option<crate::ImageDropShadow>,
     blur: Pixels,
     object_fit: ObjectFit,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
@@ -229,6 +230,7 @@ impl Default for ImageStyle {
             brightness: 1.0,
             saturation: 1.0,
             transformation: None,
+            drop_shadow: None,
             blur: px(0.0),
             object_fit: ObjectFit::Contain,
             loading: None,
@@ -265,6 +267,13 @@ pub trait StyledImage: Sized {
     /// bounds.
     fn with_transformation(mut self, transformation: crate::Transformation) -> Self {
         self.image_style().transformation = Some(transformation);
+        self
+    }
+
+    /// Draw a shadow in the shape of the image's visible pixels, like the CSS
+    /// `drop-shadow()` filter. It follows the corner radii and [`Self::with_transformation`].
+    fn drop_shadow(mut self, drop_shadow: crate::ImageDropShadow) -> Self {
+        self.image_style().drop_shadow = Some(drop_shadow);
         self
     }
 
@@ -637,6 +646,7 @@ impl Element for Img {
                                 brightness: self.style.brightness,
                                 saturation: self.style.saturation,
                                 transformation: self.style.transformation,
+                                drop_shadow: self.style.drop_shadow,
                             },
                         )
                         .log_err();
@@ -1028,6 +1038,69 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn drop_shadow_paints_a_tinted_blurred_mask_under_the_image(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let frame = Frame::new(ImageBuffer::from_pixel(32, 32, Rgba([0, 0, 0, 255])));
+        let image = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+        let shadow_color = crate::hsla(0.0, 0.0, 1.0, 0.9);
+        let rotation = crate::Transformation::rotate(crate::radians(1.0));
+        window.draw(point(px(10.), px(10.)), size(px(16.), px(16.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size(px(16.))
+                .with_transformation(rotation)
+                .drop_shadow(crate::ImageDropShadow {
+                    offset: point(px(0.), px(0.)),
+                    std_deviation: px(4.),
+                    color: shadow_color,
+                })
+                .into_any_element()
+        });
+
+        window.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            let shadow = scene
+                .monochrome_sprites
+                .last()
+                .expect("drop shadow should paint a monochrome sprite");
+            let image = scene
+                .polychrome_sprites
+                .last()
+                .expect("image should paint a sprite");
+            let scale_factor = window.scale_factor();
+            let padding = crate::text_system::glyph_blur::blur_padding(
+                crate::image_shadow::blur_for_std_deviation(4.0 * scale_factor),
+            ) as f32;
+            assert!(shadow.order <= image.order);
+            assert_eq!(shadow.color, shadow_color);
+            assert_eq!(shadow.transformation, image.transformation);
+            assert_eq!(shadow.bounds.origin.x.0, image.bounds.origin.x.0 - padding);
+            assert_eq!(
+                shadow.bounds.size.width.0,
+                image.bounds.size.width.0 + padding * 2.0
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn transparent_drop_shadow_paints_nothing(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(8, 8);
+        window.draw(point(px(0.), px(0.)), size(px(8.), px(8.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size(px(8.))
+                .drop_shadow(crate::ImageDropShadow {
+                    offset: point(px(0.), px(0.)),
+                    std_deviation: px(0.),
+                    color: crate::transparent_black(),
+                })
+                .into_any_element()
+        });
+        window.update(|window, _| {
+            assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+        });
     }
 
     #[gpui::test]
