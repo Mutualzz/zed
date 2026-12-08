@@ -3718,6 +3718,10 @@ pub struct KeystrokeEvent {
 
     /// The context stack at the time
     pub context_stack: Vec<KeyContext>,
+
+    /// The physical key (DOM `KeyboardEvent.code`) of the key event, when the platform reports one.
+    /// Only filled for keystroke interceptors.
+    pub code: Option<&'static str>,
 }
 
 struct NullHttpClient;
