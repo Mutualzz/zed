@@ -2901,11 +2901,13 @@ impl Window {
         }
     }
 
-    /// Linux (wayland) only: Set the window's input region, the area that receives pointer
+    /// Linux (wayland) and Windows: Set the window's input region, the area that receives pointer
     /// and touch input. Events outside it pass through to whatever is below the window.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
-    /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
+    ///   Windows has no partial regions: any non-empty list makes the whole window receive input.
+    /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input
+    ///   (`WS_EX_TRANSPARENT | WS_EX_LAYERED` on Windows, like Electron's `setIgnoreMouseEvents`).
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         match region {

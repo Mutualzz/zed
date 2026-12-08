@@ -915,6 +915,23 @@ impl PlatformWindow for WindowsWindow {
             .ok();
     }
 
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let click_through = region.is_some_and(|region| region.is_empty());
+        let click_through_style = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let hwnd = self.0.hwnd;
+        unsafe {
+            let current_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as u32);
+            let next_style = if click_through {
+                current_style | click_through_style
+            } else {
+                current_style & !click_through_style
+            };
+            if next_style != current_style {
+                set_window_long(hwnd, GWL_EXSTYLE, next_style.0 as isize);
+            }
+        }
+    }
+
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
         let hwnd = self.0.hwnd;
