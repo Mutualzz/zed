@@ -57,8 +57,17 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
+    system_fallbacks: HashMap<SystemFallbackKey, Option<(FontId, SharedString)>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SystemFallbackKey {
+    family: SharedString,
+    character: char,
+    weight: u16,
+    italic: bool,
 }
 
 struct LoadedFont {
@@ -139,6 +148,7 @@ impl CosmicTextSystem {
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
+            system_fallbacks: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -158,6 +168,7 @@ impl CosmicTextSystem {
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
+            system_fallbacks: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -328,6 +339,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.system_fallbacks.clear();
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
@@ -555,6 +567,135 @@ impl CosmicTextSystemState {
             .with_context(|| format!("unable to render glyph via swash for {params:?}"))
     }
 
+    fn fallback_chain_with_system_fonts(
+        &mut self,
+        text: &str,
+        range: Range<usize>,
+        primary: FontId,
+        properties: &FontMatchProperties,
+    ) -> Arc<[(FontId, SharedString)]> {
+        let system_chain = self.system_fallback_chain(text, range, primary, properties);
+        if system_chain.is_empty() {
+            return Arc::clone(&properties.fallback_chain);
+        }
+        properties
+            .fallback_chain
+            .iter()
+            .cloned()
+            .chain(system_chain)
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn system_fallback_chain(
+        &mut self,
+        text: &str,
+        range: Range<usize>,
+        primary: FontId,
+        properties: &FontMatchProperties,
+    ) -> Vec<(FontId, SharedString)> {
+        let mut chain: Vec<(FontId, SharedString)> = Vec::new();
+        for grapheme in text[range].graphemes(true) {
+            let Some(character) = grapheme.chars().next() else {
+                continue;
+            };
+            if (character as u32) <= 0x7F || character.is_whitespace() {
+                continue;
+            }
+            let covered = charmap_covers(&self.loaded_fonts, primary, character)
+                || properties
+                    .fallback_chain
+                    .iter()
+                    .chain(chain.iter())
+                    .any(|(font_id, _)| charmap_covers(&self.loaded_fonts, *font_id, character));
+            if covered {
+                continue;
+            }
+            if let Some(fallback) = self.system_fallback_for(properties, character)
+                && !chain.contains(&fallback)
+            {
+                chain.push(fallback);
+            }
+        }
+        chain
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    fn system_fallback_chain(
+        &mut self,
+        _text: &str,
+        _range: Range<usize>,
+        _primary: FontId,
+        _properties: &FontMatchProperties,
+    ) -> Vec<(FontId, SharedString)> {
+        Vec::new()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn system_fallback_for(
+        &mut self,
+        properties: &FontMatchProperties,
+        character: char,
+    ) -> Option<(FontId, SharedString)> {
+        let italic = !matches!(properties.style, Style::Normal);
+        let key = SystemFallbackKey {
+            family: properties.primary_family_name.clone(),
+            character,
+            weight: properties.weight.0,
+            italic,
+        };
+        if let Some(cached) = self.system_fallbacks.get(&key) {
+            return cached.clone();
+        }
+
+        let families = crate::fontconfig_fallback::fallback_families(
+            &properties.primary_family_name,
+            character,
+            properties.weight.0,
+            italic,
+        );
+        let mut found = None;
+        for family in families {
+            if *family == *properties.primary_family_name {
+                continue;
+            }
+            let Some(candidates) = self
+                .load_family(&family, &FontFeatures::default(), None)
+                .ok()
+            else {
+                continue;
+            };
+            let covering: SmallVec<[FontId; 4]> = candidates
+                .into_iter()
+                .filter(|font_id| charmap_covers(&self.loaded_fonts, *font_id, character))
+                .collect();
+            if covering.is_empty() {
+                continue;
+            }
+            let requested = Font {
+                family: SharedString::from(family),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: gpui::FontWeight(properties.weight.0 as f32),
+                style: if italic {
+                    gpui::FontStyle::Italic
+                } else {
+                    gpui::FontStyle::Normal
+                },
+            };
+            let Some(index) = find_best_match(&requested, &covering, self).ok() else {
+                continue;
+            };
+            let font_id = covering[index];
+            if let Some(matched) = self.font_match_properties(font_id) {
+                found = Some((font_id, matched.primary_family_name));
+                break;
+            }
+        }
+        self.system_fallbacks.insert(key, found.clone());
+        found
+    }
+
     /// This is used when cosmic_text has chosen a fallback font instead of using the requested
     /// font, typically to handle some unicode characters. When this happens, `loaded_fonts` may not
     /// yet have an entry for this fallback font, and so one is added.
@@ -705,14 +846,19 @@ impl CosmicTextSystemState {
                 continue;
             };
 
+            let fallback_chain = self.fallback_chain_with_system_fonts(
+                text,
+                offs..run_end,
+                run.font_id,
+                &properties,
+            );
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
-            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
-                .fallback_chain
+            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = fallback_chain
                 .iter()
                 .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
                 .collect();
 
-            let spans = if properties.fallback_chain.is_empty() {
+            let spans = if fallback_chain.is_empty() {
                 let mut spans = SmallVec::<[RunSpan; 4]>::new();
                 spans.push(RunSpan {
                     start: offs,
@@ -724,14 +870,7 @@ impl CosmicTextSystemState {
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
-                compute_run_spans(
-                    text,
-                    offs,
-                    run.len,
-                    run.font_id,
-                    &properties.fallback_chain,
-                    &covers,
-                )
+                compute_run_spans(text, offs, run.len, run.font_id, &fallback_chain, &covers)
             };
 
             for span in spans {
@@ -1896,5 +2035,50 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn characters_missing_from_the_font_use_the_fontconfig_fallback() -> Result<()> {
+        let character = '\u{1D5A2}';
+        let Some(expected_family) =
+            crate::fontconfig_fallback::fallback_families("Lilex", character, 400, false)
+                .into_iter()
+                .find(|family| family != "Lilex")
+        else {
+            return Ok(());
+        };
+        let text_system = CosmicTextSystem::new("IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let font_id = text_system.font_id(&gpui::font("Lilex"))?;
+        let text = "\u{1D5A2}x";
+        let layout = text_system.layout_line(
+            text,
+            gpui::px(14.0),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+
+        let state = text_system.0.read();
+        let fallback_run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.index == 0))
+            .context("no run holds the fallback character")?;
+        let fallback_family = state
+            .font_match_properties(fallback_run.font_id)
+            .context("the fallback font has no properties")?
+            .primary_family_name;
+        assert_eq!(&*fallback_family, expected_family.as_str());
+
+        let latin_run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.index > 0))
+            .context("no run holds the latin character")?;
+        assert_eq!(latin_run.font_id, font_id);
+        Ok(())
     }
 }
