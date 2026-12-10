@@ -58,6 +58,7 @@ struct CosmicTextSystemState {
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_fallbacks: HashMap<SystemFallbackKey, Option<(FontId, SharedString)>>,
+    weighted_variants: HashMap<(FontId, u16), FontId>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -75,6 +76,8 @@ struct LoadedFont {
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+    requested_weight: Option<u16>,
+    synthetic_bold: bool,
 }
 
 struct FontMatchProperties {
@@ -147,6 +150,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
             system_fallbacks: HashMap::default(),
+            weighted_variants: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -167,6 +171,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
             system_fallbacks: HashMap::default(),
+            weighted_variants: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -213,8 +218,9 @@ impl PlatformTextSystem for CosmicTextSystem {
         };
 
         let ix = find_best_match(font, candidates, &state)?;
-
-        Ok(candidates[ix])
+        let font_id = candidates[ix];
+        let requested_weight = font.weight.0.round().clamp(1.0, 1000.0) as u16;
+        Ok(state.weighted_variant(font_id, requested_weight, true))
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -448,6 +454,8 @@ impl CosmicTextSystemState {
                 features: cosmic_features.clone(),
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
+                requested_weight: None,
+                synthetic_bold: false,
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
         }
@@ -549,7 +557,11 @@ impl CosmicTextSystemState {
             &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
         };
 
+        let synthetic_bold = loaded_font.synthetic_bold;
         let mut renderer = Render::new(sources);
+        if synthetic_bold {
+            renderer.embolden(synthetic_bold_strength(pixel_size * params.scale_factor));
+        }
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -563,6 +575,56 @@ impl CosmicTextSystemState {
         renderer
             .render(&mut scaler, glyph_id)
             .with_context(|| format!("unable to render glyph via swash for {params:?}"))
+    }
+
+    fn face_weight(&self, font_id: FontId) -> u16 {
+        self.font_system
+            .db()
+            .face(self.loaded_font(font_id).font.id())
+            .map_or(Weight::NORMAL.0, |face| face.weight.0)
+    }
+
+    fn requested_weight(&self, font_id: FontId) -> u16 {
+        self.loaded_font(font_id)
+            .requested_weight
+            .unwrap_or_else(|| self.face_weight(font_id))
+    }
+
+    fn weighted_variant(
+        &mut self,
+        font_id: FontId,
+        requested_weight: u16,
+        remember_requested_weight: bool,
+    ) -> FontId {
+        if self.loaded_font(font_id).requested_weight.is_some() {
+            return font_id;
+        }
+        let face_weight = self.face_weight(font_id);
+        let loaded_font = self.loaded_font(font_id);
+        let synthetic_bold = !loaded_font.is_known_emoji_font
+            && !has_weight_axis(&loaded_font.font)
+            && needs_synthetic_bold(requested_weight, face_weight);
+        let keeps_weight = remember_requested_weight && requested_weight != face_weight;
+        if !synthetic_bold && !keeps_weight {
+            return font_id;
+        }
+        if let Some(variant) = self.weighted_variants.get(&(font_id, requested_weight)) {
+            return *variant;
+        }
+        let variant = FontId(self.loaded_fonts.len());
+        let loaded_font = self.loaded_font(font_id);
+        let weighted = LoadedFont {
+            font: Arc::clone(&loaded_font.font),
+            features: loaded_font.features.clone(),
+            is_known_emoji_font: loaded_font.is_known_emoji_font,
+            user_fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
+            requested_weight: Some(requested_weight),
+            synthetic_bold,
+        };
+        self.loaded_fonts.push(weighted);
+        self.weighted_variants
+            .insert((font_id, requested_weight), variant);
+        variant
     }
 
     fn fallback_chain_with_system_fonts(
@@ -593,6 +655,7 @@ impl CosmicTextSystemState {
         properties: &FontMatchProperties,
     ) -> Vec<(FontId, SharedString)> {
         let mut chain: Vec<(FontId, SharedString)> = Vec::new();
+        let requested_weight = self.requested_weight(primary);
         for grapheme in text[range].graphemes(true) {
             let Some(character) = grapheme.chars().next() else {
                 continue;
@@ -610,10 +673,12 @@ impl CosmicTextSystemState {
                 continue;
             }
             let emoji = crate::fontconfig_fallback::is_emoji_grapheme(grapheme);
-            if let Some(fallback) = self.system_fallback_for(properties, character, emoji)
-                && !chain.contains(&fallback)
+            if let Some((font_id, family)) = self.system_fallback_for(properties, character, emoji)
             {
-                chain.push(fallback);
+                let font_id = self.weighted_variant(font_id, requested_weight, false);
+                if !chain.iter().any(|(existing, _)| *existing == font_id) {
+                    chain.push((font_id, family));
+                }
             }
         }
         chain
@@ -688,11 +753,9 @@ impl CosmicTextSystemState {
     /// current use of this field is for the *input* of `layout_line`, and so it's fine to use
     /// `font_id_for_cosmic_id` when computing the *output* of `layout_line`.
     fn font_id_for_cosmic_id(&mut self, id: cosmic_text::fontdb::ID) -> Result<FontId> {
-        if let Some(ix) = self
-            .loaded_fonts
-            .iter()
-            .position(|loaded_font| loaded_font.font.id() == id)
-        {
+        if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
+            loaded_font.font.id() == id && loaded_font.requested_weight.is_none()
+        }) {
             Ok(FontId(ix))
         } else {
             let font = self
@@ -711,6 +774,8 @@ impl CosmicTextSystemState {
                 features: CosmicFontFeatures::new(),
                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
                 user_fallback_chain: Arc::from(Vec::new()),
+                requested_weight: None,
+                synthetic_bold: false,
             });
 
             Ok(font_id)
@@ -1284,6 +1349,24 @@ fn pick_covering_slot(
         .position(|(fb_id, _)| covers(*fb_id, ch))
 }
 
+const SYNTHETIC_BOLD_WEIGHT_GAP: u16 = 200;
+const SYNTHETIC_BOLD_EM_DIVISOR: f32 = 24.0;
+
+fn has_weight_axis(font: &CosmicTextFont) -> bool {
+    let weight_tag = swash::tag_from_bytes(b"wght");
+    font.as_swash()
+        .variations()
+        .any(|axis| axis.tag() == weight_tag)
+}
+
+fn needs_synthetic_bold(requested_weight: u16, face_weight: u16) -> bool {
+    requested_weight > face_weight.saturating_add(SYNTHETIC_BOLD_WEIGHT_GAP)
+}
+
+fn synthetic_bold_strength(pixels_per_em: f32) -> f32 {
+    pixels_per_em / SYNTHETIC_BOLD_EM_DIVISOR / 2.0
+}
+
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
     loaded_fonts
         .get(id.0)
@@ -1443,7 +1526,21 @@ mod tests {
 
                 assert!(cold_waiting);
                 assert_eq!(result.expect("cached lookup blocked"), expected);
-                assert_eq!(cold_result.expect("cold lookup panicked"), expected);
+                let cold_font_id = cold_result.expect("cold lookup panicked");
+                assert_eq!(
+                    platform_text_system
+                        .0
+                        .read()
+                        .loaded_font(cold_font_id)
+                        .font
+                        .id(),
+                    platform_text_system
+                        .0
+                        .read()
+                        .loaded_font(expected)
+                        .font
+                        .id()
+                );
                 warm_result
                     .expect("warm lookup panicked")
                     .expect("receiver dropped");
@@ -1496,7 +1593,10 @@ mod tests {
                 ..regular.clone()
             };
             let font_id = text_system.font_id(&requested)?;
-            assert_eq!(font_id, regular_id);
+            assert_eq!(
+                text_system.0.read().loaded_font(font_id).font.id(),
+                text_system.0.read().loaded_font(regular_id).font.id()
+            );
             assert_eq!(
                 text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::NORMAL, gpui::FontStyle::Normal)
@@ -2115,6 +2215,136 @@ mod tests {
         for text in ["\u{1F4F7}x", "\u{2699}\u{FE0F}x"] {
             let (family, _) = fallback_family_for_first_grapheme(text, gpui::FontWeight::SEMIBOLD)?;
             assert_eq!(&*family, expected_family.as_str(), "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_bold_follows_blinks_weight_gap() {
+        assert!(needs_synthetic_bold(700, 400));
+        assert!(!needs_synthetic_bold(600, 400));
+        assert!(!needs_synthetic_bold(700, 500));
+        assert!(needs_synthetic_bold(900, 600));
+        assert!(!needs_synthetic_bold(700, 700));
+    }
+
+    #[test]
+    fn synthetic_bold_strength_is_half_of_skias_em_fraction() {
+        assert_eq!(synthetic_bold_strength(24.0), 0.5);
+        assert_eq!(synthetic_bold_strength(48.0), 1.0);
+    }
+
+    fn glyph_width(
+        text_system: &CosmicTextSystem,
+        font_id: FontId,
+        character: char,
+    ) -> Result<i32> {
+        let glyph_id = text_system
+            .glyph_for_char(font_id, character)
+            .context("missing glyph")?;
+        let bounds = text_system.glyph_raster_bounds(&RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: gpui::px(32.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+            blur: 0,
+        })?;
+        Ok(bounds.size.width.0)
+    }
+
+    #[test]
+    fn bold_without_a_bold_face_is_synthesized() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let regular = text_system.font_id(&gpui::font("Lilex"))?;
+        let semibold = text_system.font_id(&Font {
+            weight: gpui::FontWeight::SEMIBOLD,
+            ..gpui::font("Lilex")
+        })?;
+        let bold = text_system.font_id(&Font {
+            weight: gpui::FontWeight::BOLD,
+            ..gpui::font("Lilex")
+        })?;
+        assert!(!text_system.0.read().loaded_font(semibold).synthetic_bold);
+        assert!(text_system.0.read().loaded_font(bold).synthetic_bold);
+        assert!(glyph_width(&text_system, bold, 'l')? > glyph_width(&text_system, regular, 'l')?);
+        assert_eq!(
+            text_system.advance(
+                bold,
+                text_system.glyph_for_char(bold, 'l').context("glyph")?
+            )?,
+            text_system.advance(
+                regular,
+                text_system.glyph_for_char(regular, 'l').context("glyph")?
+            )?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_real_bold_face_is_never_synthesized() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
+        ])?;
+        let bold = text_system.font_id(&Font {
+            weight: gpui::FontWeight::BOLD,
+            ..gpui::font("Lilex")
+        })?;
+        assert!(!text_system.0.read().loaded_font(bold).synthetic_bold);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn fallback_spans_are_synthesized_like_chromium() -> Result<()> {
+        if crate::fontconfig_fallback::fallback_families('\u{1D5A2}', false).is_empty() {
+            return Ok(());
+        }
+        for (weight, expect_synthetic) in [
+            (gpui::FontWeight::SEMIBOLD, false),
+            (gpui::FontWeight::BOLD, true),
+        ] {
+            let text_system = CosmicTextSystem::new("IBM Plex Sans");
+            text_system.add_fonts(vec![
+                Cow::Borrowed(LILEX),
+                Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
+            ])?;
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..gpui::font("Lilex")
+            })?;
+            let text = "\u{1D5A2}x";
+            let layout = text_system.layout_line(
+                text,
+                gpui::px(14.0),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            let fallback_run = layout
+                .runs
+                .iter()
+                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == 0))
+                .context("no run holds the fallback character")?;
+            let state = text_system.0.read();
+            let face_weight = state
+                .font_match_properties(fallback_run.font_id)
+                .context("missing properties")?
+                .weight
+                .0;
+            let synthetic = state.loaded_font(fallback_run.font_id).synthetic_bold;
+            assert_eq!(
+                synthetic,
+                expect_synthetic && needs_synthetic_bold(weight.0 as u16, face_weight),
+                "weight {weight:?}"
+            );
         }
         Ok(())
     }
