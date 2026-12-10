@@ -1,41 +1,41 @@
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, c_int};
 use std::ptr;
 
-use fontconfig_sys::constants::{
-    FC_CHARSET, FC_FAMILY, FC_SLANT, FC_SLANT_ITALIC, FC_SLANT_ROMAN, FC_WEIGHT,
-};
+use fontconfig_sys::constants::{FC_CHARSET, FC_FAMILY, FC_LANG, FC_SCALABLE};
 use fontconfig_sys::{
-    FcChar8, FcCharSet, FcCharSetAddChar, FcCharSetCreate, FcCharSetDestroy, FcCharSetHasChar,
-    FcConfigSubstitute, FcDefaultSubstitute, FcFontSetDestroy, FcFontSort, FcMatchPattern,
-    FcPattern, FcPatternAddCharSet, FcPatternAddInteger, FcPatternAddString, FcPatternCreate,
-    FcPatternDestroy, FcPatternGetCharSet, FcPatternGetString, FcResult, FcResultMatch,
+    FcBool, FcChar8, FcCharSet, FcCharSetAddChar, FcCharSetCreate, FcCharSetDestroy,
+    FcCharSetHasChar, FcConfigSubstitute, FcDefaultSubstitute, FcFontSetDestroy, FcFontSort,
+    FcMatchPattern, FcPattern, FcPatternAddBool, FcPatternAddCharSet, FcPatternAddString,
+    FcPatternCreate, FcPatternDestroy, FcPatternGetCharSet, FcPatternGetString, FcResult,
+    FcResultMatch,
 };
-
-const OPENTYPE_TO_FONTCONFIG_WEIGHTS: [(f32, f32); 11] = [
-    (100.0, 0.0),
-    (200.0, 40.0),
-    (300.0, 50.0),
-    (350.0, 55.0),
-    (380.0, 75.0),
-    (400.0, 80.0),
-    (500.0, 100.0),
-    (600.0, 180.0),
-    (700.0, 200.0),
-    (800.0, 205.0),
-    (900.0, 210.0),
-];
+use unicode_properties::{EmojiStatus, UnicodeEmoji};
 
 const MAX_CANDIDATE_FAMILIES: usize = 8;
+const EMOJI_LANGUAGE: &CStr = c"und-zsye";
+const VARIATION_SELECTOR_TEXT: char = '\u{FE0E}';
+const VARIATION_SELECTOR_EMOJI: char = '\u{FE0F}';
+const FONTCONFIG_TRUE: FcBool = 1;
 
-pub(crate) fn fallback_families(
-    family: &str,
-    character: char,
-    weight: u16,
-    italic: bool,
-) -> Vec<String> {
-    let Ok(family) = CString::new(family) else {
-        return Vec::new();
-    };
+pub(crate) fn is_emoji_grapheme(grapheme: &str) -> bool {
+    if grapheme.contains(VARIATION_SELECTOR_EMOJI) {
+        return true;
+    }
+    if grapheme.contains(VARIATION_SELECTOR_TEXT) {
+        return false;
+    }
+    grapheme.chars().next().is_some_and(|character| {
+        matches!(
+            character.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+    })
+}
+
+pub(crate) fn fallback_families(character: char, emoji: bool) -> Vec<String> {
     let mut families = Vec::new();
     unsafe {
         let pattern = FcPatternCreate();
@@ -48,33 +48,23 @@ pub(crate) fn fallback_families(
             return families;
         }
         FcCharSetAddChar(charset, character as u32);
-        FcPatternAddString(
-            pattern,
-            FC_FAMILY.as_ptr(),
-            family.as_ptr().cast::<FcChar8>(),
-        );
         FcPatternAddCharSet(pattern, FC_CHARSET.as_ptr(), charset);
-        FcPatternAddInteger(
-            pattern,
-            FC_WEIGHT.as_ptr(),
-            fontconfig_weight(weight as f32).round() as i32,
-        );
-        FcPatternAddInteger(
-            pattern,
-            FC_SLANT.as_ptr(),
-            if italic {
-                FC_SLANT_ITALIC
-            } else {
-                FC_SLANT_ROMAN
-            },
-        );
+        FcPatternAddBool(pattern, FC_SCALABLE.as_ptr(), FONTCONFIG_TRUE);
+        if emoji {
+            FcPatternAddString(
+                pattern,
+                FC_LANG.as_ptr(),
+                EMOJI_LANGUAGE.as_ptr().cast::<FcChar8>(),
+            );
+        }
         FcConfigSubstitute(ptr::null_mut(), pattern, FcMatchPattern);
         FcDefaultSubstitute(pattern);
 
         let mut result: FcResult = FcResultMatch;
         let font_set = FcFontSort(ptr::null_mut(), pattern, 0, ptr::null_mut(), &mut result);
         if !font_set.is_null() {
-            let fonts = std::slice::from_raw_parts((*font_set).fonts, (*font_set).nfont as usize);
+            let font_count = usize::try_from((*font_set).nfont as c_int).unwrap_or_default();
+            let fonts = std::slice::from_raw_parts((*font_set).fonts, font_count);
             for &font in fonts {
                 if families.len() >= MAX_CANDIDATE_FAMILIES {
                     break;
@@ -118,34 +108,17 @@ unsafe fn pattern_family(font: *mut FcPattern) -> Option<String> {
     }
 }
 
-fn fontconfig_weight(opentype_weight: f32) -> f32 {
-    let (first_opentype, first_fontconfig) = OPENTYPE_TO_FONTCONFIG_WEIGHTS[0];
-    if opentype_weight <= first_opentype {
-        return first_fontconfig;
-    }
-    for pair in OPENTYPE_TO_FONTCONFIG_WEIGHTS.windows(2) {
-        let (lower_opentype, lower_fontconfig) = pair[0];
-        let (upper_opentype, upper_fontconfig) = pair[1];
-        if opentype_weight <= upper_opentype {
-            let progress = (opentype_weight - lower_opentype) / (upper_opentype - lower_opentype);
-            return lower_fontconfig + progress * (upper_fontconfig - lower_fontconfig);
-        }
-    }
-    OPENTYPE_TO_FONTCONFIG_WEIGHTS[OPENTYPE_TO_FONTCONFIG_WEIGHTS.len() - 1].1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn opentype_weights_map_to_fontconfig_weights() {
-        assert_eq!(fontconfig_weight(400.0), 80.0);
-        assert_eq!(fontconfig_weight(500.0), 100.0);
-        assert_eq!(fontconfig_weight(600.0), 180.0);
-        assert_eq!(fontconfig_weight(700.0), 200.0);
-        assert_eq!(fontconfig_weight(950.0), 210.0);
-        assert_eq!(fontconfig_weight(50.0), 0.0);
-        assert_eq!(fontconfig_weight(450.0), 90.0);
+    fn emoji_graphemes_follow_presentation_and_variation_selectors() {
+        assert!(is_emoji_grapheme("\u{1F4F7}"));
+        assert!(is_emoji_grapheme("\u{2699}\u{FE0F}"));
+        assert!(!is_emoji_grapheme("\u{2699}"));
+        assert!(!is_emoji_grapheme("\u{1F4F7}\u{FE0E}"));
+        assert!(!is_emoji_grapheme("\u{1D5A2}"));
+        assert!(is_emoji_grapheme("\u{1F44B}\u{1F3FD}"));
     }
 }
