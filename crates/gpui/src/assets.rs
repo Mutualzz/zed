@@ -39,6 +39,18 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+/// Identifies a copy of an image frame resampled to the device size it is painted at,
+/// built like Chromium's default sampling for downscaled images.
+#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+pub struct RenderScaledImageParams {
+    /// The image the copy is built from.
+    pub image_id: ImageId,
+    /// The image frame the copy is built from.
+    pub frame_index: usize,
+    /// Painted size of the image in device pixels: width, height.
+    pub size: [i32; 2],
+}
+
 /// Identifies the blurred alpha mask of an image's drop shadow in the sprite atlas.
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub struct RenderImageShadowParams {

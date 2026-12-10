@@ -41,9 +41,9 @@ use crate::{
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
     FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
     LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderImageShadowParams, RenderSvgParams,
-    Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window,
-    WindowControlArea, hash, point, px, size,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderImageShadowParams,
+    RenderScaledImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size,
+    SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea, hash, point, px, size,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -1811,6 +1811,7 @@ pub enum AtlasKey {
     Glyph(RenderGlyphParams),
     Svg(RenderSvgParams),
     Image(RenderImageParams),
+    ScaledImage(RenderScaledImageParams),
     ImageShadow(RenderImageShadowParams),
 }
 
@@ -1828,7 +1829,7 @@ impl AtlasKey {
                 }
             }
             AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
-            AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
+            AtlasKey::Image(_) | AtlasKey::ScaledImage(_) => AtlasTextureKind::Polychrome,
             AtlasKey::ImageShadow(_) => AtlasTextureKind::Monochrome,
         }
     }
@@ -1849,6 +1850,12 @@ impl From<RenderSvgParams> for AtlasKey {
 impl From<RenderImageParams> for AtlasKey {
     fn from(params: RenderImageParams) -> Self {
         Self::Image(params)
+    }
+}
+
+impl From<RenderScaledImageParams> for AtlasKey {
+    fn from(params: RenderScaledImageParams) -> Self {
+        Self::ScaledImage(params)
     }
 }
 

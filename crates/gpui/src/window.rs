@@ -1289,6 +1289,7 @@ pub struct Window {
     pub(crate) text_selection: crate::text_selection::TextSelection,
     glyph_shadow: Option<crate::TextShadow>,
     image_shadow_keys: FxHashMap<crate::ImageId, Vec<crate::RenderImageShadowParams>>,
+    scaled_image_keys: FxHashMap<crate::ImageId, Vec<crate::RenderScaledImageParams>>,
     grayscale_text: bool,
     filter_active: bool,
     pub(crate) mouse_position: Point<Pixels>,
@@ -2490,6 +2491,7 @@ impl Window {
             text_selection: crate::text_selection::TextSelection::default(),
             glyph_shadow: None,
             image_shadow_keys: FxHashMap::default(),
+            scaled_image_keys: FxHashMap::default(),
             grayscale_text: false,
             filter_active: false,
             next_tooltip_id: TooltipId::default(),
@@ -5918,23 +5920,7 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let tile = self.image_tile(&data, frame_index, image_bounds.size)?;
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6150,6 +6136,60 @@ impl Window {
         });
     }
 
+    fn image_tile(
+        &mut self,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        painted_size: Size<Pixels>,
+    ) -> Result<AtlasTile> {
+        let source_size = data.size(frame_index);
+        let target_size = crate::image_downscale::scaled_size(painted_size, self.scale_factor());
+        if crate::image_downscale::mip_level(source_size, target_size) == 0 {
+            let params = RenderImageParams {
+                image_id: data.id,
+                frame_index,
+            };
+            return Ok(self
+                .sprite_atlas
+                .get_or_insert_with(params.into(), &mut || {
+                    Ok(Some((
+                        source_size,
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+                .expect("Callback above only returns Some"));
+        }
+
+        let params = crate::RenderScaledImageParams {
+            image_id: data.id,
+            frame_index,
+            size: [target_size.width.0, target_size.height.0],
+        };
+        let known = self.scaled_image_keys.entry(data.id).or_default();
+        if !known.contains(&params) {
+            known.push(params.clone());
+        }
+        Ok(self
+            .sprite_atlas
+            .get_or_insert_with(params.into(), &mut || {
+                let bytes = data
+                    .as_bytes(frame_index)
+                    .expect("It's the caller's job to pass a valid frame index");
+                Ok(Some((
+                    target_size,
+                    Cow::Owned(crate::image_downscale::downscale_image(
+                        bytes,
+                        source_size,
+                        target_size,
+                    )),
+                )))
+            })?
+            .expect("Callback above only returns Some"))
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
@@ -6163,8 +6203,20 @@ impl Window {
         for params in self.image_shadow_keys.remove(&data.id).unwrap_or_default() {
             self.sprite_atlas.remove(&params.into());
         }
+        for params in self.scaled_image_keys.remove(&data.id).unwrap_or_default() {
+            self.sprite_atlas.remove(&params.into());
+        }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scaled_image_atlas_entries(&self, data: &RenderImage) -> usize {
+        self.scaled_image_keys.get(&data.id).map_or(0, |keys| {
+            keys.iter()
+                .filter(|params| self.sprite_atlas.contains(&(*params).clone().into()))
+                .count()
+        })
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.

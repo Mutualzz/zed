@@ -1041,6 +1041,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn downscaled_images_paint_a_resampled_copy_at_device_size(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(512, 512);
+        window.draw(point(px(0.), px(0.)), size(px(48.), px(48.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size(px(48.))
+                .into_any_element()
+        });
+
+        window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("image should paint a sprite");
+            let expected = (48.0 * window.scale_factor()).round() as i32;
+            assert_eq!(sprite.tile.bounds.size.width.0, expected);
+            assert_eq!(sprite.tile.bounds.size.height.0, expected);
+            assert_eq!(window.scaled_image_atlas_entries(&image), 1);
+            window.drop_image(image.clone()).expect("drop image");
+            assert_eq!(window.scaled_image_atlas_entries(&image), 0);
+        });
+    }
+
+    #[gpui::test]
+    fn images_near_their_own_size_paint_the_original_frame(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(64, 64);
+        window.draw(point(px(0.), px(0.)), size(px(48.), px(48.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .size(px(48.))
+                .into_any_element()
+        });
+
+        window.update(|window, _| {
+            if window.scale_factor() < 1.0 {
+                return;
+            }
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("image should paint a sprite");
+            assert_eq!(sprite.tile.bounds.size.width.0, 64);
+            assert_eq!(window.scaled_image_atlas_entries(&image), 0);
+        });
+    }
+
+    #[gpui::test]
     fn drop_shadow_paints_a_tinted_blurred_mask_under_the_image(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let frame = Frame::new(ImageBuffer::from_pixel(32, 32, Rgba([0, 0, 0, 255])));
