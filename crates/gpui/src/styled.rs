@@ -822,6 +822,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Scales this element and its children around their centre by a separate factor per axis
+    /// when painting, like CSS `transform: scale(x, y)`. Layout is unchanged.
+    fn scale_xy(mut self, x: f32, y: f32) -> Self {
+        let transform = self.style().transform.get_or_insert_with(Default::default);
+        transform.scale_x = x;
+        transform.scale_y = y;
+        self
+    }
+
     /// Moves this element and its children when painting, like CSS
     /// `transform: translate(x, y)`. Layout is unchanged.
     fn translate(mut self, x: impl Into<crate::Pixels>, y: impl Into<crate::Pixels>) -> Self {

@@ -155,6 +155,8 @@ fn mix_transform(
 ) -> ElementTransform {
     ElementTransform {
         scale: from.scale + (to.scale - from.scale) * progress,
+        scale_x: from.scale_x + (to.scale_x - from.scale_x) * progress,
+        scale_y: from.scale_y + (to.scale_y - from.scale_y) * progress,
         translate: point(
             mix_pixels(from.translate.x, to.translate.x, progress),
             mix_pixels(from.translate.y, to.translate.y, progress),
@@ -434,10 +436,14 @@ mod tests {
     fn transforms_interpolate_scale_and_translation() {
         let lifted = ElementTransform {
             scale: 1.1,
+            scale_x: 1.2,
             translate: point(px(0.0), px(-1.0)),
+            ..ElementTransform::default()
         };
         let midway = mix_transform(&ElementTransform::default(), &lifted, 0.5);
         assert!((midway.scale - 1.05).abs() < 1e-5);
+        assert!((midway.scale_x - 1.1).abs() < 1e-5);
+        assert!((midway.scale_y - 1.0).abs() < 1e-5);
         assert_eq!(midway.translate, point(px(0.0), px(-0.5)));
         let mut state = None;
         let start = Instant::now();

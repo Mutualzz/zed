@@ -380,6 +380,10 @@ pub struct PerspectiveTilt {
 pub struct ElementTransform {
     /// The uniform scale factor, like CSS `scale(..)`.
     pub scale: f32,
+    /// An extra horizontal scale factor, like the first value of CSS `scale(x, y)`.
+    pub scale_x: f32,
+    /// An extra vertical scale factor, like the second value of CSS `scale(x, y)`.
+    pub scale_y: f32,
     /// The translation, like CSS `translate(..)`.
     pub translate: Point<Pixels>,
 }
@@ -388,6 +392,8 @@ impl Default for ElementTransform {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
             translate: Point::default(),
         }
     }
@@ -396,14 +402,17 @@ impl Default for ElementTransform {
 impl ElementTransform {
     /// Whether the transform leaves the element where it is.
     pub fn is_identity(&self) -> bool {
-        self.scale == 1.0 && self.translate == Point::default()
+        self.scale == 1.0
+            && self.scale_x == 1.0
+            && self.scale_y == 1.0
+            && self.translate == Point::default()
     }
 
     /// The paint transform for an element with `bounds`, scaling around its centre.
     pub fn paint_transform(&self, bounds: Bounds<Pixels>, scale_factor: f32) -> PaintTransform {
-        PaintTransform::around(
+        PaintTransform::around_axes(
             bounds.center().scale(scale_factor),
-            self.scale,
+            Size::new(self.scale * self.scale_x, self.scale * self.scale_y),
             self.translate.scale(scale_factor),
         )
     }

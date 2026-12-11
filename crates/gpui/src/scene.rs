@@ -527,17 +527,17 @@ impl Primitive {
                 quad.bounds = transform.bounds(quad.bounds);
                 quad.corner_radii = transform.corners(quad.corner_radii);
                 quad.border_widths = Edges {
-                    top: transform.length(quad.border_widths.top),
-                    right: transform.length(quad.border_widths.right),
-                    bottom: transform.length(quad.border_widths.bottom),
-                    left: transform.length(quad.border_widths.left),
+                    top: transform.vertical_length(quad.border_widths.top),
+                    right: transform.horizontal_length(quad.border_widths.right),
+                    bottom: transform.vertical_length(quad.border_widths.bottom),
+                    left: transform.horizontal_length(quad.border_widths.left),
                 };
                 quad.content_mask = transform.content_mask(&quad.content_mask, outer_mask);
             }
             Primitive::Path(_) => {}
             Primitive::Underline(underline) => {
                 underline.bounds = transform.bounds(underline.bounds);
-                underline.thickness = transform.length(underline.thickness);
+                underline.thickness = transform.vertical_length(underline.thickness);
                 underline.content_mask =
                     transform.content_mask(&underline.content_mask, outer_mask);
             }
@@ -570,7 +570,7 @@ impl Primitive {
             Primitive::FilterStart(filter) | Primitive::FilterEnd(filter) => {
                 filter.bounds = transform.bounds(filter.bounds);
                 filter.radius = transform.length(filter.radius);
-                filter.perspective = transform.length(filter.perspective);
+                filter.perspective = transform.vertical_length(filter.perspective);
                 filter.origin = transform.point(filter.origin);
                 filter.content_mask = transform.content_mask(&filter.content_mask, outer_mask);
             }
@@ -1083,13 +1083,16 @@ pub struct TransformationMatrix {
 
 impl Eq for TransformationMatrix {}
 
-/// A uniform scale followed by a translation, applied to everything an element paints, like
-/// CSS `transform: translate(..) scale(..)`. Maps a point `p` to `p * scale + offset`. Axis
-/// aligned, so rectangles stay rectangles and every primitive can be mapped on the CPU.
+/// A scale followed by a translation, applied to everything an element paints, like CSS
+/// `transform: translate(..) scale(..)`. Maps a point `p` to `p * scale + offset`, with a
+/// separate scale per axis. Axis aligned, so rectangles stay rectangles and every primitive can
+/// be mapped on the CPU.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintTransform {
-    /// The scale factor.
-    pub scale: f32,
+    /// The horizontal scale factor.
+    pub scale_x: f32,
+    /// The vertical scale factor.
+    pub scale_y: f32,
     /// The translation applied after scaling, in scaled pixels.
     pub offset: Point<ScaledPixels>,
 }
@@ -1097,27 +1100,42 @@ pub struct PaintTransform {
 impl PaintTransform {
     /// Scales by `scale` around `origin`, then moves by `translate`.
     pub fn around(origin: Point<ScaledPixels>, scale: f32, translate: Point<ScaledPixels>) -> Self {
+        Self::around_axes(origin, Size::new(scale, scale), translate)
+    }
+
+    /// Scales by `scale.width` horizontally and `scale.height` vertically around `origin`, then
+    /// moves by `translate`.
+    pub fn around_axes(
+        origin: Point<ScaledPixels>,
+        scale: Size<f32>,
+        translate: Point<ScaledPixels>,
+    ) -> Self {
         Self {
-            scale,
+            scale_x: scale.width,
+            scale_y: scale.height,
             offset: Point::new(
-                ScaledPixels(origin.x.0 * (1.0 - scale) + translate.x.0),
-                ScaledPixels(origin.y.0 * (1.0 - scale) + translate.y.0),
+                ScaledPixels(origin.x.0 * (1.0 - scale.width) + translate.x.0),
+                ScaledPixels(origin.y.0 * (1.0 - scale.height) + translate.y.0),
             ),
         }
     }
 
     /// Whether the transform leaves everything where it is.
     pub fn is_identity(&self) -> bool {
-        self.scale == 1.0 && self.offset.x.0 == 0.0 && self.offset.y.0 == 0.0
+        self.scale_x == 1.0
+            && self.scale_y == 1.0
+            && self.offset.x.0 == 0.0
+            && self.offset.y.0 == 0.0
     }
 
     /// The transform that applies `self` first, then `outer`.
     pub fn then(self, outer: PaintTransform) -> Self {
         Self {
-            scale: self.scale * outer.scale,
+            scale_x: self.scale_x * outer.scale_x,
+            scale_y: self.scale_y * outer.scale_y,
             offset: Point::new(
-                ScaledPixels(self.offset.x.0 * outer.scale + outer.offset.x.0),
-                ScaledPixels(self.offset.y.0 * outer.scale + outer.offset.y.0),
+                ScaledPixels(self.offset.x.0 * outer.scale_x + outer.offset.x.0),
+                ScaledPixels(self.offset.y.0 * outer.scale_y + outer.offset.y.0),
             ),
         }
     }
@@ -1125,14 +1143,25 @@ impl PaintTransform {
     /// Maps a point.
     pub fn point(&self, point: Point<ScaledPixels>) -> Point<ScaledPixels> {
         Point::new(
-            ScaledPixels(point.x.0 * self.scale + self.offset.x.0),
-            ScaledPixels(point.y.0 * self.scale + self.offset.y.0),
+            ScaledPixels(point.x.0 * self.scale_x + self.offset.x.0),
+            ScaledPixels(point.y.0 * self.scale_y + self.offset.y.0),
         )
     }
 
-    /// Maps a length, which only scales.
+    /// Maps a horizontal length, which only scales.
+    pub fn horizontal_length(&self, length: ScaledPixels) -> ScaledPixels {
+        ScaledPixels(length.0 * self.scale_x)
+    }
+
+    /// Maps a vertical length, which only scales.
+    pub fn vertical_length(&self, length: ScaledPixels) -> ScaledPixels {
+        ScaledPixels(length.0 * self.scale_y)
+    }
+
+    /// Maps a length without a direction (a blur radius), scaled by the geometric mean of the
+    /// two axes so the area it covers scales like the element.
     pub fn length(&self, length: ScaledPixels) -> ScaledPixels {
-        ScaledPixels(length.0 * self.scale)
+        ScaledPixels(length.0 * (self.scale_x * self.scale_y).abs().sqrt())
     }
 
     /// Maps bounds.
@@ -1140,18 +1169,20 @@ impl PaintTransform {
         Bounds {
             origin: self.point(bounds.origin),
             size: Size {
-                width: self.length(bounds.size.width),
-                height: self.length(bounds.size.height),
+                width: self.horizontal_length(bounds.size.width),
+                height: self.vertical_length(bounds.size.height),
             },
         }
     }
 
     fn corners(&self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        let corner_scale = self.scale_x.min(self.scale_y);
+        let radius = |radius: ScaledPixels| ScaledPixels(radius.0 * corner_scale);
         Corners {
-            top_left: self.length(corners.top_left),
-            top_right: self.length(corners.top_right),
-            bottom_right: self.length(corners.bottom_right),
-            bottom_left: self.length(corners.bottom_left),
+            top_left: radius(corners.top_left),
+            top_right: radius(corners.top_right),
+            bottom_right: radius(corners.bottom_right),
+            bottom_left: radius(corners.bottom_left),
         }
     }
 
@@ -1167,23 +1198,24 @@ impl PaintTransform {
 
     fn matrix(&self) -> TransformationMatrix {
         TransformationMatrix {
-            rotation_scale: [[self.scale, 0.0], [0.0, self.scale]],
+            rotation_scale: [[self.scale_x, 0.0], [0.0, self.scale_y]],
             translation: [self.offset.x.0, self.offset.y.0],
         }
     }
 
     fn inverse_matrix(&self) -> TransformationMatrix {
-        let inverse_scale = if self.scale.abs() <= f32::EPSILON {
-            0.0
-        } else {
-            1.0 / self.scale
+        let invert = |scale: f32| {
+            if scale.abs() <= f32::EPSILON {
+                0.0
+            } else {
+                1.0 / scale
+            }
         };
+        let inverse_x = invert(self.scale_x);
+        let inverse_y = invert(self.scale_y);
         TransformationMatrix {
-            rotation_scale: [[inverse_scale, 0.0], [0.0, inverse_scale]],
-            translation: [
-                -self.offset.x.0 * inverse_scale,
-                -self.offset.y.0 * inverse_scale,
-            ],
+            rotation_scale: [[inverse_x, 0.0], [0.0, inverse_y]],
+            translation: [-self.offset.x.0 * inverse_x, -self.offset.y.0 * inverse_y],
         }
     }
 
@@ -1689,6 +1721,40 @@ mod tests {
             }
         );
         assert_eq!(bounds[2], square(20.));
+    }
+
+    #[test]
+    fn paint_transforms_scale_each_axis_separately() {
+        let mut scene = Scene::default();
+        scene.push_paint_transform(
+            PaintTransform::around_axes(
+                point(ScaledPixels(5.), ScaledPixels(5.)),
+                size(2.0, 0.5),
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+            ),
+            window_mask(),
+        );
+        scene.insert_primitive(Quad {
+            corner_radii: Corners::all(ScaledPixels(4.)),
+            border_widths: Edges::all(ScaledPixels(2.)),
+            content_mask: window_mask(),
+            ..quad(0.)
+        });
+        scene.pop_paint_transform();
+        scene.finish();
+        let drawn = &scene.quads[0];
+        assert_eq!(
+            drawn.bounds,
+            Bounds {
+                origin: point(ScaledPixels(-5.), ScaledPixels(2.5)),
+                size: size(ScaledPixels(20.), ScaledPixels(5.)),
+            }
+        );
+        assert_eq!(drawn.border_widths.left, ScaledPixels(4.));
+        assert_eq!(drawn.border_widths.right, ScaledPixels(4.));
+        assert_eq!(drawn.border_widths.top, ScaledPixels(1.));
+        assert_eq!(drawn.border_widths.bottom, ScaledPixels(1.));
+        assert_eq!(drawn.corner_radii.top_left, ScaledPixels(2.));
     }
 
     #[test]
